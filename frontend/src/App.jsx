@@ -1,488 +1,485 @@
-import React, { useState, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import './index.css';
 
+const API_URL = 'http://localhost:8000';
+
+const totalKnown = (total) => Number(total) > 0;
+
+const formatBytes = (bytes) => {
+  if (!bytes) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  return `${parseFloat((bytes / 1024 ** i).toFixed(1))} ${units[i]}`;
+};
+
+const formatDuration = (seconds) => {
+  if (!seconds) return '';
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  const s = Math.floor(seconds % 60);
+  return h > 0
+    ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+    : `${m}:${String(s).padStart(2, '0')}`;
+};
+
+const hasFps = (fps) => Math.round(Number(fps)) >= 1;
+
+/* One tile per resolution: keep the smoothest copy of each — audio is added for you. */
+const ladderFrom = (formats) => {
+  const byHeight = new Map();
+  for (const format of formats) {
+    const height = parseInt(String(format.resolution).replace('p', ''), 10);
+    if (!height) continue;
+    const best = byHeight.get(height);
+    if (!best || (format.fps || 0) > (best.fps || 0) || (best.filesize === 0 && format.filesize > 0)) {
+      byHeight.set(height, { ...format, height });
+    }
+  }
+  return [...byHeight.values()].sort((a, b) => a.height - b.height);
+};
+
 const App = () => {
-  const [url, setUrl] = useState('');
+  const [query, setQuery] = useState('');
+  const [meta, setMeta] = useState(null);
   const [formats, setFormats] = useState([]);
-  const [selectedFormat, setSelectedFormat] = useState(null);
-  const [videoTitle, setVideoTitle] = useState('');
-  const [videoInfo, setVideoInfo] = useState(null);
+  const [selected, setSelected] = useState(null);
+  const [engine, setEngine] = useState('checking');
   const [loading, setLoading] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [progress, setProgress] = useState(null);
   const [error, setError] = useState('');
-  const [success, setSuccess] = useState('');
-  const abortControllerRef = useRef(null);
+  const [notice, setNotice] = useState('');
+  const abortRef = useRef(null);
+  const inputRef = useRef(null);
 
-  const API_URL = 'http://localhost:8000';
+  const ladder = useMemo(() => ladderFrom(formats), [formats]);
 
-  // Fetch available formats when URL changes
   useEffect(() => {
-    const timer = setTimeout(() => {
-      if (url.trim() && (url.includes('youtube.com') || url.includes('youtu.be'))) {
-        fetchFormats();
-      }
-    }, 800);
+    let alive = true;
+    fetch(`${API_URL}/api/health`)
+      .then((response) => {
+        if (alive) setEngine(response.ok ? 'online' : 'offline');
+      })
+      .catch(() => {
+        if (alive) setEngine('offline');
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
 
-    return () => clearTimeout(timer);
-  }, [url]);
-
-  const fetchFormats = async () => {
-    if (!url.trim()) return;
+  const fetchFormats = useCallback(async (value) => {
+    const link = value.trim();
+    if (!link) {
+      setError('Paste a YouTube link first.');
+      inputRef.current?.focus();
+      return;
+    }
 
     setError('');
+    setNotice('');
     setLoading(true);
+    setMeta(null);
     setFormats([]);
-    setSelectedFormat(null);
-    setVideoInfo(null);
+    setSelected(null);
 
     try {
-      const response = await fetch(
-        `${API_URL}/api/formats?url=${encodeURIComponent(url)}`
-      );
-      
-      if (!response.ok) {
-        throw new Error('Failed to load video information');
+      const response = await fetch(`${API_URL}/api/formats?url=${encodeURIComponent(link)}`);
+      const data = await response.json().catch(() => null);
+
+      if (!response.ok || !data || data.status !== 'success') {
+        throw new Error('We could not find that video. Check the link and try again.');
       }
 
-      const data = await response.json();
-
-      if (data.status === 'success') {
-        setVideoTitle(data.title);
-        setVideoInfo({
-          title: data.title,
-          duration: data.duration,
-          uploader: data.uploader,
-        });
-        setFormats(data.formats);
-        if (data.formats.length > 0) {
-          setSelectedFormat(data.formats[0].format_id);
-        }
-      } else {
-        setError(data.detail || 'Unable to load video information');
+      const options = ladderFrom(data.formats || []);
+      if (options.length === 0) {
+        throw new Error('No downloadable qualities were found for this video.');
       }
+
+      const preferred =
+        options.find((option) => option.height === 1080) ??
+        [...options].reverse().find((option) => option.height <= 1080) ??
+        options[0];
+
+      setMeta({
+        title: data.title || 'Your video',
+        channel: data.uploader || '',
+        duration: data.duration || 0,
+      });
+      setFormats(data.formats || []);
+      setSelected(preferred);
     } catch (err) {
-      setError('Unable to load video. Please check the URL and try again.');
-      console.error('Format fetch error:', err);
+      setError(err.message || 'We could not find that video. Check the link and try again.');
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
 
-  const formatDuration = (seconds) => {
-    if (!seconds) return 'Unknown';
-    const hours = Math.floor(seconds / 3600);
-    const minutes = Math.floor((seconds % 3600) / 60);
-    const secs = seconds % 60;
-    
-    if (hours > 0) {
-      return `${hours}h ${minutes}m`;
-    }
-    return `${minutes}m ${secs}s`;
+  const handleSubmit = (event) => {
+    event.preventDefault();
+    fetchFormats(query);
   };
 
   const handleDownload = async () => {
-    if (!selectedFormat) {
-      setError('Please select a quality format');
-      return;
-    }
-
-    if (!url.trim()) {
-      setError('Please enter a YouTube URL');
-      return;
-    }
+    if (!selected || downloading) return;
 
     setError('');
-    setSuccess('');
+    setNotice('');
     setDownloading(true);
-    setProgress({ 
-      status: 'starting', 
-      loaded: 0, 
-      total: 0,
-      percent: 0,
-      speed: 'Initializing...'
-    });
+    setProgress({ loaded: 0, total: 0, percent: 0, speed: 0, elapsed: 0 });
 
-    // Create abort controller for cancellation
-    abortControllerRef.current = new AbortController();
-    const startTime = Date.now();
-    let lastUpdate = startTime;
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const startedAt = Date.now();
+    let lastPaint = startedAt;
 
     try {
-      const downloadUrl = 
-        `${API_URL}/api/download-stream?url=${encodeURIComponent(url)}&format_id=${selectedFormat}`;
-
-      const response = await fetch(downloadUrl, {
-        method: 'POST',
-        signal: abortControllerRef.current.signal,
-      });
+      const response = await fetch(
+        `${API_URL}/api/download-stream?url=${encodeURIComponent(query.trim())}&format_id=${selected.format_id}`,
+        { method: 'POST', signal: controller.signal },
+      );
 
       if (!response.ok) {
-        throw new Error('Server returned an error. Check the URL and try again.');
+        throw new Error('The download did not start. Try another quality.');
       }
 
-      // Get total size if available
-      const contentLength = response.headers.get('content-length');
-      const total = contentLength ? parseInt(contentLength, 10) : 0;
+      const total = parseInt(response.headers.get('content-length') || '0', 10);
+      const disposition = response.headers.get('content-disposition') || '';
+      const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+      const plainMatch = disposition.match(/filename="?([^";]+)"?/i);
+      const rawName = utf8Match ? decodeURIComponent(utf8Match[1]) : plainMatch ? plainMatch[1] : '';
+      const filename = rawName.trim() || `${meta?.title || 'video'}.mp4`;
 
-      // Get filename from response headers
-      const contentDisposition = response.headers.get('content-disposition');
-      let filename = 'video.mp4';
-      if (contentDisposition) {
-        const filenameMatch = contentDisposition.match(/filename=([^;]+)/);
-        if (filenameMatch) {
-          filename = filenameMatch[1].replace(/"/g, '');
-        }
-      }
-
-      // Read the response as a blob with progress tracking
       const reader = response.body.getReader();
       const chunks = [];
-      let receivedLength = 0;
+      let received = 0;
 
       while (true) {
         const { done, value } = await reader.read();
-
         if (done) break;
-
         chunks.push(value);
-        receivedLength += value.length;
+        received += value.length;
 
-        // Update progress
         const now = Date.now();
-        if (now - lastUpdate > 250) {  // Update every 250ms
-          const timeElapsed = (now - startTime) / 1000; // seconds
-          const speed = receivedLength / timeElapsed; // bytes per second
-          const speedMB = (speed / 1024 / 1024).toFixed(2);
-          
-          let percent = 0;
-          if (total > 0) {
-            percent = Math.round((receivedLength / total) * 100);
-          }
-
+        if (now - lastPaint > 200) {
+          const elapsed = (now - startedAt) / 1000;
           setProgress({
-            status: 'downloading',
-            loaded: receivedLength,
-            total: total,
-            percent: percent,
-            speed: `${speedMB} MB/s`,
-            timeElapsed: Math.floor(timeElapsed),
+            loaded: received,
+            total,
+            percent: total > 0 ? Math.min(99, Math.round((received / total) * 100)) : 0,
+            speed: received / elapsed,
+            elapsed: Math.floor(elapsed),
           });
-
-          lastUpdate = now;
+          lastPaint = now;
         }
       }
 
-      // Combine chunks into blob
       const blob = new Blob(chunks, { type: 'video/mp4' });
-
-      // Trigger download
-      const blobUrl = window.URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = blobUrl;
-      link.download = filename;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      window.URL.revokeObjectURL(blobUrl);
+      const objectUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = objectUrl;
+      anchor.download = filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
 
       setProgress({
-        status: 'completed',
+        loaded: received,
+        total: received,
         percent: 100,
-        loaded: receivedLength,
-        total: receivedLength,
+        speed: 0,
+        elapsed: Math.floor((Date.now() - startedAt) / 1000),
       });
-
-      setSuccess(`Download complete: ${filename}`);
-      resetForm();
-
+      setNotice(`Saved ${filename}`);
     } catch (err) {
       if (err.name === 'AbortError') {
-        setError('Download cancelled');
+        setError('Download cancelled.');
       } else {
-        setError(`Download failed: ${err.message}`);
-        console.error('Download error:', err);
+        setError(err.message || 'Something went wrong. Try again.');
       }
       setProgress(null);
     } finally {
       setDownloading(false);
-      abortControllerRef.current = null;
+      abortRef.current = null;
     }
   };
 
   const cancelDownload = () => {
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
-      setDownloading(false);
-      setProgress(null);
-    }
+    abortRef.current?.abort();
   };
 
-  const resetForm = () => {
-    setUrl('');
-    setFormats([]);
-    setSelectedFormat(null);
-    setVideoTitle('');
-    setVideoInfo(null);
-    setProgress(null);
-    setTimeout(() => setSuccess(''), 3000);
+  const stepSelection = (event) => {
+    if (!ladder.length) return;
+    const index = ladder.findIndex((option) => option.format_id === selected?.format_id);
+    let next = null;
+
+    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') next = Math.min(index + 1, ladder.length - 1);
+    else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') next = Math.max(index - 1, 0);
+    else if (event.key === 'Home') next = 0;
+    else if (event.key === 'End') next = ladder.length - 1;
+
+    if (next === null) return;
+    event.preventDefault();
+    setSelected(ladder[next]);
+    event.currentTarget.querySelectorAll('[role="radio"]')[next]?.focus();
   };
 
-  const formatBytes = (bytes) => {
-    if (bytes === 0) return '0 B';
-    const k = 1024;
-    const sizes = ['B', 'KB', 'MB', 'GB'];
-    const i = Math.floor(Math.log(bytes) / Math.log(k));
-    return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
-  };
-
-  const isValidUrl = url.includes('youtube.com') || url.includes('youtu.be');
+  const engineLabel = engine === 'online' ? 'Ready' : engine === 'offline' ? 'Offline' : 'Connecting…';
+  const percent = progress ? progress.percent : 0;
 
   return (
-    <div className="downloader-container">
-      {/* Header */}
-      <header className="downloader-header">
-        <div className="header-content">
-          <h1 className="header-title">YouTube Downloader</h1>
-          <p className="header-subtitle">
-            Download videos directly to your device with the quality you prefer
-          </p>
-        </div>
+    <div className="shell">
+      <a className="skip" href="#workbench">
+        Skip to the downloader
+      </a>
+
+      <header className="bar">
+        <span className="mark">
+          yt<span className="mark-slash">/</span>dl
+        </span>
+        <span className={`status status--${engine}`}>
+          <span className="status-dot" aria-hidden="true" />
+          {engineLabel}
+        </span>
       </header>
 
-      {/* Main Content */}
-      <main className="downloader-main">
-        {/* Input Section */}
-        <section className="input-section">
-          <div className="input-group">
-            <label htmlFor="url-input" className="input-label">
-              Video URL
-            </label>
-            <input
-              id="url-input"
-              type="text"
-              value={url}
-              onChange={(e) => setUrl(e.target.value)}
-              placeholder="Paste YouTube link here (youtube.com or youtu.be)"
-              className="input-field"
-              disabled={downloading}
-            />
-            {url && !isValidUrl && (
-              <p className="input-hint input-hint--error">
-                Please enter a valid YouTube URL
-              </p>
-            )}
+      <main className="main">
+        <section className="hero" aria-labelledby="hero-title">
+          <div className="hero-copy">
+            <p className="eyebrow">YouTube downloader</p>
+            <h1 className="headline" id="hero-title">
+              Want to <em>download</em>
+              <br />a video?
+            </h1>
+            <p className="lede">
+              Paste a YouTube link, pick the quality you like, and the video saves straight to your device.
+              That is the whole thing.
+            </p>
           </div>
+
+          <ol className="steps">
+            <li>
+              <span className="step-number">1</span>
+              Paste the link
+            </li>
+            <li>
+              <span className="step-number">2</span>
+              Pick a quality
+            </li>
+            <li>
+              <span className="step-number">3</span>
+              Save it to your device
+            </li>
+          </ol>
         </section>
 
-        {/* Error Message */}
-        {error && (
-          <div className="message message--error" role="alert">
-            <svg className="message-icon" viewBox="0 0 20 20" fill="currentColor">
-              <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zM8.707 7.293a1 1 0 00-1.414 1.414L8.586 10l-1.293 1.293a1 1 0 101.414 1.414L10 11.414l1.293 1.293a1 1 0 001.414-1.414L11.414 10l1.293-1.293a1 1 0 00-1.414-1.414L10 8.586 8.707 7.293z" clipRule="evenodd" />
-            </svg>
-            <span>{error}</span>
-          </div>
-        )}
+        <section id="workbench" className="workbench" aria-labelledby="workbench-title">
+          <h2 className="sr-only" id="workbench-title">
+            Download a video
+          </h2>
 
-        {/* Success Message */}
-        {success && (
-          <div className="message message--success" role="alert">
-            <svg className="message-icon" viewBox="0 0 20 20" fill="currentColor">
-              <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clipRule="evenodd" />
-            </svg>
-            <span>{success}</span>
-          </div>
-        )}
-
-        {/* Video Info Section */}
-        {videoInfo && (
-          <section className="video-info-section">
-            <div className="video-info-header">
-              <h3 className="video-info-title">{videoInfo.title}</h3>
-            </div>
-            <div className="video-info-details">
-              <div className="info-item">
-                <span className="info-label">Duration</span>
-                <span className="info-value">{formatDuration(videoInfo.duration)}</span>
-              </div>
-              <div className="info-item">
-                <span className="info-label">Channel</span>
-                <span className="info-value">{videoInfo.uploader}</span>
-              </div>
-            </div>
-          </section>
-        )}
-
-        {/* Format Selection */}
-        {formats.length > 0 && (
-          <section className="format-section">
-            <div className="section-header">
-              <h2 className="section-title">Available Quality Options</h2>
-              <p className="format-count">{formats.length} formats available</p>
-            </div>
-
-            <div className="format-grid">
-              {formats.map((format) => (
-                <div
-                  key={format.format_id}
-                  className={`format-card ${
-                    selectedFormat === format.format_id ? 'format-card--selected' : ''
-                  }`}
-                  onClick={() => setSelectedFormat(format.format_id)}
-                  role="button"
-                  tabIndex={0}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      setSelectedFormat(format.format_id);
-                    }
-                  }}
-                >
-                  <div className="format-card-header">
-                    <div className="format-resolution">{format.resolution}</div>
-                    {format.fps && <div className="format-fps">{format.fps}fps</div>}
-                  </div>
-                  
-                  <div className="format-badges">
-                    {format.has_video && <span className="badge badge--video">Video</span>}
-                    {format.has_audio && <span className="badge badge--audio">Audio</span>}
-                  </div>
-
-                  {format.filesize > 0 && (
-                    <p className="format-filesize">{formatBytes(format.filesize)}</p>
-                  )}
-                  
-                  {format.format_note && (
-                    <p className="format-note">{format.format_note}</p>
-                  )}
-
-                  <div className="format-select-indicator">
-                    <svg viewBox="0 0 20 20" fill="currentColor">
-                      <path fillRule="evenodd" d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z" clipRule="evenodd" />
-                    </svg>
-                  </div>
-                </div>
-              ))}
-            </div>
-
-            {/* Download Button */}
-            <div className="download-button-group">
-              <button
-                onClick={handleDownload}
-                disabled={!selectedFormat || downloading || loading}
-                className="btn btn--primary"
-              >
-                {downloading ? (
-                  <>
-                    <span className="btn-spinner"></span>
-                    Downloading to your device...
-                  </>
-                ) : (
-                  <>
-                    <svg className="btn-icon" viewBox="0 0 20 20" fill="currentColor">
-                      <path fillRule="evenodd" d="M3 17a1 1 0 011-1h12a1 1 0 110 2H4a1 1 0 01-1-1zm3.293-7.707a1 1 0 011.414 0L9 10.586V3a1 1 0 112 0v7.586l1.293-1.293a1 1 0 111.414 1.414l-3 3a1 1 0 01-1.414 0l-3-3a1 1 0 010-1.414z" clipRule="evenodd" />
-                    </svg>
-                    Download Video
-                  </>
-                )}
+          <form className="url-form" onSubmit={handleSubmit}>
+            <label className="field-label" htmlFor="video-url">
+              YouTube link
+            </label>
+            <div className="field-row">
+              <input
+                ref={inputRef}
+                id="video-url"
+                className="field"
+                type="text"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                placeholder="https://www.youtube.com/watch?v=…"
+                autoComplete="off"
+                spellCheck="false"
+                disabled={downloading}
+              />
+              <button className="fetch" type="submit" disabled={loading || downloading}>
+                {loading ? 'Looking…' : 'Show qualities'}
               </button>
-              
-              {downloading && (
-                <button
-                  onClick={cancelDownload}
-                  className="btn btn--cancel"
-                >
-                  Cancel
-                </button>
-              )}
             </div>
-          </section>
-        )}
+            <p className="hint">Paste a link and you will see every quality this video offers.</p>
+          </form>
 
-        {/* Progress Indicator */}
-        {downloading && progress && (
-          <section className="progress-section">
-            <div className="progress-header">
-              <h3 className="progress-title">
-                {progress.status === 'downloading' ? 'Downloading' : 'Processing'}
-              </h3>
-              <span className={`progress-status progress-status--${progress.status}`}>
-                {progress.status === 'downloading' ? 'In Progress' : 'Complete'}
-              </span>
-            </div>
+          {error && (
+            <p className="alert alert--error" role="alert">
+              {error}
+            </p>
+          )}
 
-            {progress.status === 'downloading' && (
-              <>
-                <div className="progress-bar-container">
-                  <div className="progress-bar-track">
-                    <div 
-                      className="progress-bar-fill"
-                      style={{
-                        width: `${Math.min(progress.percent, 100)}%`
-                      }}
-                    ></div>
-                  </div>
-                  <span className="progress-percent">{progress.percent}%</span>
+          {notice && (
+            <p className="alert alert--note" role="status">
+              {notice}
+            </p>
+          )}
+
+          {loading && (
+            <p className="reading" role="status">
+              <span className="reading-line" aria-hidden="true" />
+              Getting your video…
+            </p>
+          )}
+
+          {meta && (
+            <div className="result">
+              <div className="result-head">
+                <h2 className="result-title">{meta.title}</h2>
+                <p className="result-meta">
+                  {meta.channel && <span>{meta.channel}</span>}
+                  {meta.channel && meta.duration > 0 && <span aria-hidden="true">·</span>}
+                  {meta.duration > 0 && <span>{formatDuration(meta.duration)}</span>}
+                </p>
+              </div>
+
+              <section className="ladder" aria-labelledby="ladder-title">
+                <div className="ladder-head">
+                  <h3 className="section-title" id="ladder-title">
+                    Choose a quality
+                  </h3>
+                  <p className="ladder-hint">Use arrow keys</p>
                 </div>
 
-                <div className="progress-details">
-                  <div className="progress-item">
-                    <span className="progress-label">Speed</span>
-                    <span className="progress-value">{progress.speed}</span>
-                  </div>
-                  <div className="progress-item">
-                    <span className="progress-label">Downloaded</span>
-                    <span className="progress-value">
-                      {formatBytes(progress.loaded)} 
-                      {progress.total > 0 && ` / ${formatBytes(progress.total)}`}
+                <div className="readout">
+                  <p className="figure-wrap">
+                    <span className="figure" key={selected?.format_id} aria-hidden="true">
+                      {selected?.height ?? '—'}
                     </span>
-                  </div>
-                  {progress.timeElapsed && (
-                    <div className="progress-item">
-                      <span className="progress-label">Time</span>
-                      <span className="progress-value">{progress.timeElapsed}s</span>
+                    <span className="figure-unit" aria-hidden="true">
+                      p
+                    </span>
+                  </p>
+
+                  <dl className="readout-specs">
+                    <div>
+                      <dt>Approx. size</dt>
+                      <dd>{selected?.filesize ? formatBytes(selected.filesize) : 'Shown when it starts'}</dd>
                     </div>
+                  </dl>
+                </div>
+
+                <div className="ruler" role="radiogroup" aria-label="Video quality" onKeyDown={stepSelection}>
+                  {ladder.map((option) => {
+                    const active = selected?.format_id === option.format_id;
+                    return (
+                      <button
+                        key={option.format_id}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        tabIndex={active ? 0 : -1}
+                        className={`ruler-option${active ? ' is-active' : ''}`}
+                        onClick={() => setSelected(option)}
+                      >
+                        <span className="ruler-tick" aria-hidden="true" />
+                        <span className="ruler-label">
+                          {option.height}
+                          <span className="ruler-unit">p</span>
+                        </span>
+                        <span className="ruler-note">{hasFps(option.fps) ? Math.round(option.fps) : '—'}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <p className="sr-only" aria-live="polite">
+                  {selected ? `Selected ${selected.height}p` : 'No quality selected'}
+                </p>
+
+                <div className="action">
+                  <button
+                    className="download"
+                    type="button"
+                    onClick={handleDownload}
+                    disabled={downloading || !selected}
+                  >
+                    <span className="download-label">
+                      {downloading ? 'Saving to your device' : `Download ${selected?.height ?? ''}p`}
+                    </span>
+                    <span className="download-arrow" aria-hidden="true">
+                      {downloading ? '···' : '↓'}
+                    </span>
+                  </button>
+
+                  {downloading && (
+                    <button className="cancel" type="button" onClick={cancelDownload}>
+                      Cancel
+                    </button>
                   )}
                 </div>
-              </>
-            )}
 
-            {progress.status === 'completed' && (
-              <div className="progress-finished">
-                <svg viewBox="0 0 20 20" fill="currentColor">
-                  <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clipRule="evenodd" />
-                </svg>
-                <p>Download saved to your device!</p>
-              </div>
-            )}
-          </section>
-        )}
-
-        {/* Loading State */}
-        {loading && (
-          <section className="loading-section">
-            <div className="spinner-container">
-              <div className="spinner"></div>
-              <p className="loading-text">Fetching video information...</p>
+                {downloading && progress && (
+                  <div className="meter-block">
+                    <div
+                      className="meter"
+                      role="progressbar"
+                      aria-label="Download progress"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={totalKnown(progress.total) ? percent : undefined}
+                    >
+                      <span className="meter-fill" style={{ '--p': percent / 100 }} />
+                    </div>
+                    <dl className="stats">
+                      <div>
+                        <dt>Progress</dt>
+                        <dd>{totalKnown(progress.total) ? `${percent}%` : 'Starting'}</dd>
+                      </div>
+                      <div>
+                        <dt>Downloaded</dt>
+                        <dd>
+                          {formatBytes(progress.loaded)}
+                          {totalKnown(progress.total) ? ` / ${formatBytes(progress.total)}` : ''}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>Speed</dt>
+                        <dd>{progress.speed ? `${(progress.speed / 1048576).toFixed(1)} MB/s` : '—'}</dd>
+                      </div>
+                      <div>
+                        <dt>Time</dt>
+                        <dd>{`${progress.elapsed}s`}</dd>
+                      </div>
+                    </dl>
+                  </div>
+                )}
+              </section>
             </div>
-          </section>
-        )}
+          )}
 
-        {/* Empty State */}
-        {!loading && formats.length === 0 && !url && (
-          <section className="empty-state">
-            <h3 className="empty-state-title">Ready to download</h3>
-            <p className="empty-state-text">
-              Paste a YouTube URL above to get started. Choose your preferred quality and download directly to your device.
-            </p>
-          </section>
-        )}
+          {!meta && !loading && (
+            <section className="idle" aria-labelledby="idle-title">
+              <div className="ladder-head">
+                <h2 className="section-title" id="idle-title">
+                  Choose a quality
+                </h2>
+                <p className="ladder-hint">Nothing loaded yet</p>
+              </div>
+              <div className="idle-scale" aria-hidden="true">
+                {[144, 240, 360, 480, 720, 1080, 1440, 2160].map((height) => (
+                  <span className="idle-tick" key={height}>
+                    <span className="ruler-tick" />
+                    <span className="ruler-label">{height}</span>
+                  </span>
+                ))}
+              </div>
+              <p className="idle-note">
+                Paste a link above and the qualities available for that video will show up here.
+              </p>
+            </section>
+          )}
+        </section>
       </main>
 
-      {/* Footer */}
-      <footer className="downloader-footer">
-        <p className="footer-text">
-          Developed by Saif
+      <footer className="footer">
+        <p className="disclaimer">
+          Download only videos you own or have permission to use. Please respect YouTube&apos;s Terms of
+          Service and copyright law.
+        </p>
+        <p className="colophon">
+          <span>Free to use</span>
+          <span>Downloads go straight to your device</span>
         </p>
       </footer>
     </div>

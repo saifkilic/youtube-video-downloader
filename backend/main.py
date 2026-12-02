@@ -4,6 +4,7 @@ from fastapi.middleware.cors import CORSMiddleware
 import yt_dlp
 import io
 from pathlib import Path
+from urllib.parse import quote
 import traceback
 import json
 
@@ -29,6 +30,13 @@ for ext in ["", ".exe"]:
         ffmpeg_path = str(candidate)
         print(f"✅ Using bundled ffmpeg: {ffmpeg_path}")
         break
+
+def content_disposition(filename: str) -> str:
+    """Build a header safe for latin-1 encoding, keeping the real name via RFC 5987."""
+    ascii_name = filename.encode("ascii", "ignore").decode("ascii")
+    ascii_name = ascii_name.replace('"', "").replace("\\", "").strip() or "video.mp4"
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename)}"
+
 
 def extract_video_id(url: str) -> str:
     """Extract video ID from YouTube URL"""
@@ -197,7 +205,7 @@ async def download_stream(url: str = Query(...), format_id: str = None):
             generate(),
             media_type="video/mp4",
             headers={
-                "Content-Disposition": f"attachment; filename={filename}",
+                "Content-Disposition": content_disposition(filename),
                 "Cache-Control": "no-cache, no-store, must-revalidate",
                 "X-Accel-Buffering": "no",  # Disable proxy buffering
             }
