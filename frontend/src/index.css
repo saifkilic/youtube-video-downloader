@@ -422,6 +422,18 @@ p {
   max-width: 70ch;
 }
 
+.link-thumb {
+  margin: 1rem auto 0;
+  display: block;
+  width: 100%;
+  max-width: 22rem;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  border-radius: var(--r-lg);
+  border: 1px solid var(--hairline);
+  background: var(--surface-2);
+}
+
 /* ===== Alerts ===== */
 .alert {
   margin-top: 1.25rem;
@@ -496,6 +508,18 @@ p {
   border-radius: var(--r-xl);
   background: var(--surface);
   animation: rise var(--dur-slow) var(--ease) both;
+  overflow: hidden;
+}
+
+.result-thumb {
+  display: block;
+  width: 100%;
+  max-width: 32rem;
+  margin: 0 auto clamp(1rem, 2vw, 1.5rem);
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  border-radius: var(--r-lg);
+  background: var(--surface-2);
 }
 
 @keyframes rise {

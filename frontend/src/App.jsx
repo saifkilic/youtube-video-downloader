@@ -25,6 +25,11 @@ const formatDuration = (seconds) => {
 const hasFps = (fps) => Math.round(Number(fps)) >= 1;
 
 /* One tile per resolution: keep the smoothest copy of each — audio is added for you. */
+const videoIdFromUrl = (value) => {
+  const match = String(value || '').match(/(?:v=|youtu\.be\/|embed\/|shorts\/|live\/)([A-Za-z0-9_-]{11})/);
+  return match ? match[1] : '';
+};
+
 const ladderFrom = (formats) => {
   const byHeight = new Map();
   for (const format of formats) {
@@ -54,6 +59,8 @@ const App = () => {
   const inputRef = useRef(null);
 
   const ladder = useMemo(() => ladderFrom(formats), [formats]);
+  const previewId = useMemo(() => videoIdFromUrl(query), [query]);
+  const previewThumb = previewId ? `https://img.youtube.com/vi/${previewId}/hqdefault.jpg` : '';
 
   useEffect(() => {
     let alive = true;
@@ -116,6 +123,7 @@ const App = () => {
         title: data.title || 'Your video',
         channel: data.uploader || '',
         duration: data.duration || 0,
+        thumbnail: data.thumbnail || '',
       });
       setFormats(data.formats || []);
       setSelected(preferred);
@@ -371,6 +379,17 @@ const App = () => {
               </button>
             </div>
             <p className="hint">Paste a link and you will see every quality this video offers.</p>
+            {previewThumb && (
+              <img
+                className="link-thumb"
+                src={previewThumb}
+                alt=""
+                loading="lazy"
+                onError={(e) => {
+                  e.currentTarget.style.display = 'none';
+                }}
+              />
+            )}
           </form>
 
           {error && (
@@ -394,6 +413,17 @@ const App = () => {
 
           {meta && (
             <div className="result">
+              {meta.thumbnail && (
+                <img
+                  className="result-thumb"
+                  src={meta.thumbnail}
+                  alt=""
+                  loading="lazy"
+                  onError={(e) => {
+                    e.currentTarget.style.display = 'none';
+                  }}
+                />
+              )}
               <div className="result-head">
                 <h2 className="result-title">{meta.title}</h2>
                 <p className="result-meta">

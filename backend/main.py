@@ -290,11 +290,17 @@ async def get_formats(url: str = Query(...)):
             reverse=True
         )
 
+        video_id = info.get('id') or extract_video_id(url)
+        thumbnail = info.get('thumbnail') or (
+            f"https://img.youtube.com/vi/{video_id}/hqdefault.jpg" if video_id else None
+        )
+
         return {
             "status": "success",
             "title": info.get('title', 'Unknown Video'),
             "duration": info.get('duration', 0),
             "uploader": info.get('uploader', 'Unknown'),
+            "thumbnail": thumbnail,
             "formats": formats[:30]
         }
     except Exception as e:
