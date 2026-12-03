@@ -2,7 +2,12 @@
 
 A self-hosted YouTube downloader with a FastAPI backend and a React frontend. Paste a video URL, pick a quality, and the video streams directly to your browser — nothing is stored on the server.
 
-## Disclaimer
+## Demo
+
+![Demo](assets/demo.gif)
+
+Paste a link, pick a quality, and watch the download progress live.
+
 
 **This project is not hosted live.** Publicly hosting a service that downloads YouTube videos raises copyright and Terms of Service concerns, since it would let anyone redistribute or download copyrighted content without the rights holder's permission. Running your own local instance for personal, non-commercial use (e.g. saving your own content, or content you have the rights/permission to download) is a different matter, but a public deployment is not something this project intends to offer. Please respect YouTube's Terms of Service and applicable copyright law when using this software.
 
