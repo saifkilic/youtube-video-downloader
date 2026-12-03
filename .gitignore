@@ -22,3 +22,6 @@ Thumbs.db
 # Local downloads left behind by an interrupted stream
 *.part
 *.ytdl
+
+# Download staging area (progress jobs)
+backend/.downloads/

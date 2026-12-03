@@ -50,6 +50,7 @@ const App = () => {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const abortRef = useRef(null);
+  const jobRef = useRef(null);
   const inputRef = useRef(null);
 
   const ladder = useMemo(() => ladderFrom(formats), [formats]);
@@ -88,6 +89,16 @@ const App = () => {
       const data = await response.json().catch(() => null);
 
       if (!response.ok || !data || data.status !== 'success') {
+        const detail = typeof data?.detail === 'string' ? data.detail : '';
+        const unreachable = /Unable to download API page|Connection aborted|ConnectionReset|Connection reset|getaddrinfo|Failed to resolve|timed out|Name or service not known/i.test(detail);
+        const unavailable = /Video unavailable|Private video|Sign in to confirm|age-restricted|removed by the uploader/i.test(detail);
+
+        if (unreachable) {
+          throw new Error('YouTube could not be reached from this computer. Check your internet connection and try again.');
+        }
+        if (unavailable) {
+          throw new Error('That video is private, age-restricted or unavailable.');
+        }
         throw new Error('We could not find that video. Check the link and try again.');
       }
 
@@ -126,33 +137,76 @@ const App = () => {
     setError('');
     setNotice('');
     setDownloading(true);
-    setProgress({ loaded: 0, total: 0, percent: 0, speed: 0, elapsed: 0 });
+    setProgress({ stage: 'preparing', percent: 0, loaded: 0, total: 0, speed: 0, eta: null, elapsed: 0 });
 
     const controller = new AbortController();
     abortRef.current = controller;
     const startedAt = Date.now();
-    let lastPaint = startedAt;
+    const elapsed = () => Math.floor((Date.now() - startedAt) / 1000);
 
     try {
-      const response = await fetch(
-        `${API_URL}/api/download-stream?url=${encodeURIComponent(query.trim())}&format_id=${selected.format_id}`,
+      // 1. Ask the server to fetch the video; it reports progress while it works.
+      const startResponse = await fetch(
+        `${API_URL}/api/download?url=${encodeURIComponent(query.trim())}&format_id=${selected.format_id}`,
         { method: 'POST', signal: controller.signal },
       );
+      const startData = await startResponse.json().catch(() => null);
 
-      if (!response.ok) {
+      if (!startResponse.ok || !startData?.job_id) {
         throw new Error('The download did not start. Try another quality.');
       }
 
-      const total = parseInt(response.headers.get('content-length') || '0', 10);
-      const disposition = response.headers.get('content-disposition') || '';
+      const jobId = startData.job_id;
+      jobRef.current = jobId;
+
+      // 2. Follow the job until the file is ready on the server.
+      let state = null;
+      while (true) {
+        const response = await fetch(`${API_URL}/api/progress/${jobId}`, {
+          signal: controller.signal,
+          cache: 'no-store',
+        });
+        const data = await response.json().catch(() => null);
+
+        if (!response.ok || !data) {
+          throw new Error('We lost track of the download. Try again.');
+        }
+
+        state = data;
+        setProgress({
+          stage: data.stage,
+          percent: data.percent || 0,
+          loaded: data.loaded || 0,
+          total: data.total || 0,
+          speed: data.speed || 0,
+          eta: data.eta,
+          elapsed: elapsed(),
+        });
+
+        if (data.stage === 'ready') break;
+        if (data.stage === 'error') throw new Error(data.error || 'The download failed. Try another quality.');
+        if (data.stage === 'cancelled') throw new Error('Download cancelled.');
+
+        await new Promise((resolve) => setTimeout(resolve, 400));
+      }
+
+      // 3. Copy the finished file from the server to the browser.
+      const fileResponse = await fetch(`${API_URL}/api/file/${jobId}`, { signal: controller.signal });
+      if (!fileResponse.ok) {
+        throw new Error('The video was downloaded but could not be saved. Try again.');
+      }
+
+      const disposition = fileResponse.headers.get('content-disposition') || '';
       const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i);
       const plainMatch = disposition.match(/filename="?([^";]+)"?/i);
       const rawName = utf8Match ? decodeURIComponent(utf8Match[1]) : plainMatch ? plainMatch[1] : '';
-      const filename = rawName.trim() || `${meta?.title || 'video'}.mp4`;
+      const filename = rawName.trim() || state?.filename || `${meta?.title || 'video'}.mp4`;
+      const total = parseInt(fileResponse.headers.get('content-length') || '0', 10) || state?.total || 0;
 
-      const reader = response.body.getReader();
+      const reader = fileResponse.body.getReader();
       const chunks = [];
       let received = 0;
+      let lastPaint = 0;
 
       while (true) {
         const { done, value } = await reader.read();
@@ -162,19 +216,20 @@ const App = () => {
 
         const now = Date.now();
         if (now - lastPaint > 200) {
-          const elapsed = (now - startedAt) / 1000;
           setProgress({
+            stage: 'saving',
+            percent: total > 0 ? Math.min(99, Math.round((received / total) * 100)) : 0,
             loaded: received,
             total,
-            percent: total > 0 ? Math.min(99, Math.round((received / total) * 100)) : 0,
-            speed: received / elapsed,
-            elapsed: Math.floor(elapsed),
+            speed: 0,
+            eta: 0,
+            elapsed: elapsed(),
           });
           lastPaint = now;
         }
       }
 
-      const blob = new Blob(chunks, { type: 'video/mp4' });
+      const blob = new Blob(chunks, { type: fileResponse.headers.get('content-type') || 'video/mp4' });
       const objectUrl = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
       anchor.href = objectUrl;
@@ -185,11 +240,13 @@ const App = () => {
       setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
 
       setProgress({
+        stage: 'done',
+        percent: 100,
         loaded: received,
         total: received,
-        percent: 100,
         speed: 0,
-        elapsed: Math.floor((Date.now() - startedAt) / 1000),
+        eta: 0,
+        elapsed: elapsed(),
       });
       setNotice(`Saved ${filename}`);
     } catch (err) {
@@ -202,11 +259,16 @@ const App = () => {
     } finally {
       setDownloading(false);
       abortRef.current = null;
+      jobRef.current = null;
     }
   };
 
   const cancelDownload = () => {
+    const jobId = jobRef.current;
     abortRef.current?.abort();
+    if (jobId) {
+      fetch(`${API_URL}/api/cancel/${jobId}`, { method: 'POST' }).catch(() => {});
+    }
   };
 
   const stepSelection = (event) => {
@@ -226,7 +288,15 @@ const App = () => {
   };
 
   const engineLabel = engine === 'online' ? 'Ready' : engine === 'offline' ? 'Offline' : 'Connecting…';
-  const percent = progress ? progress.percent : 0;
+  const percent = progress ? Math.round(progress.percent) : 0;
+  const progressLabel = (() => {
+    if (!progress) return 'Starting…';
+    if (progress.stage === 'processing') return 'Finishing up';
+    if (progress.stage === 'ready' || progress.stage === 'saving') return 'Saving to your device';
+    if (progress.stage === 'done') return 'Saved';
+    if (percent > 0) return `Downloading ${percent}%`;
+    return 'Starting…';
+  })();
 
   return (
     <div className="shell">
@@ -395,7 +465,7 @@ const App = () => {
                     disabled={downloading || !selected}
                   >
                     <span className="download-label">
-                      {downloading ? 'Saving to your device' : `Download ${selected?.height ?? ''}p`}
+                      {downloading ? progressLabel : `Download ${selected?.height ?? ''}p`}
                     </span>
                     <span className="download-arrow" aria-hidden="true">
                       {downloading ? '···' : '↓'}
@@ -417,14 +487,14 @@ const App = () => {
                       aria-label="Download progress"
                       aria-valuemin={0}
                       aria-valuemax={100}
-                      aria-valuenow={totalKnown(progress.total) ? percent : undefined}
+                      aria-valuenow={percent}
                     >
                       <span className="meter-fill" style={{ '--p': percent / 100 }} />
                     </div>
                     <dl className="stats">
                       <div>
                         <dt>Progress</dt>
-                        <dd>{totalKnown(progress.total) ? `${percent}%` : 'Starting'}</dd>
+                        <dd>{percent > 0 ? `${percent}%` : 'Starting'}</dd>
                       </div>
                       <div>
                         <dt>Downloaded</dt>
